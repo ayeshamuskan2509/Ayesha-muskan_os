@@ -11,6 +11,7 @@ interface AgentViewProps {
   workspace: CareerOSWorkspace;
   messages: AgentMessage[];
   activeModule: ModuleId;
+  geminiConfigured?: boolean;
   onMessagesUpdate: (messages: AgentMessage[]) => void;
   onActionApplied: (
     workspace: CareerOSWorkspace,
@@ -31,6 +32,7 @@ export const AgentView: React.FC<AgentViewProps> = ({
   workspace,
   messages,
   activeModule,
+  geminiConfigured = true,
   onMessagesUpdate,
   onActionApplied,
   compactDrawer = false,
@@ -304,8 +306,17 @@ export const AgentView: React.FC<AgentViewProps> = ({
               : 'border-t border-slate-200 p-5 space-y-3 bg-slate-50/40 rounded-b-xl'
           }
         >
+          {!geminiConfigured && (
+            <div
+              role="status"
+              className="rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2 text-xs text-amber-900"
+            >
+              Gemini AI is optional and currently unconfigured (<code className="font-mono">GEMINI_API_KEY</code> is not set). All manual CareerOS tracking remains active.
+            </div>
+          )}
+
           {error && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+            <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
               {error}
             </div>
           )}
@@ -315,7 +326,7 @@ export const AgentView: React.FC<AgentViewProps> = ({
               <button
                 key={idx}
                 type="button"
-                disabled={sending}
+                disabled={sending || !geminiConfigured}
                 onClick={() => sendPrompt(prompt)}
                 className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 hover:border-indigo-300 hover:text-slate-900 text-left disabled:opacity-50"
               >
@@ -328,13 +339,19 @@ export const AgentView: React.FC<AgentViewProps> = ({
             <input
               type="text"
               value={input}
+              disabled={!geminiConfigured}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Ask about your roadmap, skill gaps, projects, or interviews..."
-              className="flex-1 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-600 focus:outline-none"
+              placeholder={
+                geminiConfigured
+                  ? 'Ask about your roadmap, skill gaps, projects, or interviews...'
+                  : 'Configure GEMINI_API_KEY in server environment to enable AI chat'
+              }
+              aria-label="Message AI Career Mentor"
+              className="flex-1 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-indigo-600 focus:outline-none disabled:opacity-60"
             />
             <button
               type="submit"
-              disabled={sending || !input.trim()}
+              disabled={sending || !input.trim() || !geminiConfigured}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#4338CA] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#3730A3] disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               {sending ? (

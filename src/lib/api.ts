@@ -29,6 +29,15 @@ export function getAuthToken(): string | null {
   return inMemoryToken;
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status = 500) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 async function requestJson<T>(
   url: string,
   options: RequestInit = {}
@@ -42,10 +51,37 @@ async function requestJson<T>(
     headers.Authorization = `Bearer ${inMemoryToken}`;
   }
 
-  const response = await fetch(url, { ...options, headers });
+  const controller = new AbortController();
+  const timeoutMs = url.includes('/api/ai/') ? 90_000 : 30_000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...options,
+      headers,
+      signal: options.signal ?? controller.signal,
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError('Request timed out. Please try again.', 408);
+    }
+    throw new ApiError(
+      'Unable to reach the CareerOS server. Check your connection and try again.',
+      0
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(data.error || `Request failed (${response.status})`);
+    const fallback =
+      response.status === 401
+        ? 'Your session has expired. Please sign in again.'
+        : `Request failed (${response.status})`;
+    throw new ApiError(data.error || fallback, response.status);
   }
   return data as T;
 }

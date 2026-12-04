@@ -56,7 +56,63 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 
 const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
 app.use(express.json({ limit: '2mb' }));
+
+function resolveDistDir(): string | null {
+  const candidates = [
+    path.resolve(__dirname, 'dist'),
+    path.resolve(process.cwd(), 'dist'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+function isProductionRuntime(): boolean {
+  const isDevLifecycle =
+    process.env.npm_lifecycle_event === 'dev' ||
+    process.execArgv.some((arg) => arg.includes('tsx'));
+  return (
+    process.env.NODE_ENV === 'production' ||
+    Boolean(process.env.RENDER) ||
+    process.env.npm_lifecycle_event === 'start' ||
+    (!isDevLifecycle && process.env.NODE_ENV !== 'development')
+  );
+}
+
+function renderSafeErrorPage(statusCode: number, title: string, detail: string): string {
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>${statusCode} — Ayesha Muskan OS</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <style>
+      body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #070b14; color: #f8fafc; display: flex; min-height: 100vh; align-items: center; justify-content: center; padding: 24px; }
+      .card { max-width: 480px; width: 100%; background: #0f172a; border: 1px solid #1e293b; border-radius: 16px; padding: 32px; box-sizing: border-box; }
+      .code { font-family: ui-monospace, monospace; font-size: 13px; color: #818cf8; margin-bottom: 8px; }
+      h1 { margin: 0 0 12px; font-size: 22px; font-weight: 600; }
+      p { margin: 0 0 24px; font-size: 14px; line-height: 1.6; color: #94a3b8; }
+      a { display: inline-block; background: #4338ca; color: #ffffff; text-decoration: none; font-size: 13px; font-weight: 500; padding: 10px 18px; border-radius: 8px; }
+      a:hover { background: #3730a3; }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="code">HTTP ${statusCode}</div>
+      <h1>${title}</h1>
+      <p>${detail}</p>
+      <a href="/">Return to Ayesha Muskan OS</a>
+    </main>
+  </body>
+</html>`;
+}
 
 const generalLimiter = createRateLimiter({
   windowMs: 60_000,
@@ -75,19 +131,39 @@ const authLimiter = createRateLimiter({
 });
 
 function handleRouteError(res: express.Response, error: unknown, context: string) {
-  console.error(`[CareerOS Error - ${context}]:`, error);
-  const message =
-    error instanceof Error ? error.message : 'Unexpected server error occurred.';
-  const status = message.includes('GEMINI_API_KEY') ? 503 : 500;
-  return res.status(status).json({ error: message });
+  const safeMsg = error instanceof Error ? error.message : 'Unexpected server error occurred.';
+  console.error(`[CareerOS API Failure] route=${context} message=${safeMsg}`);
+  const isConfigIssue = safeMsg.includes('GEMINI_API_KEY');
+  const status = isConfigIssue ? 503 : 500;
+  return res.status(status).json({
+    error: isConfigIssue
+      ? 'AI features are currently unavailable because GEMINI_API_KEY is not configured. Core workspace tracking remains available.'
+      : safeMsg,
+  });
 }
 
 // Health & configuration status (never exposes secrets)
 app.get('/api/health', (_req, res) => {
-  res.json({
-    ok: true,
+  const distDir = resolveDistDir();
+  const distBuilt = Boolean(distDir);
+  let dbConnected = false;
+  try {
+    db.prepare('SELECT 1').get();
+    dbConnected = true;
+  } catch {
+    dbConnected = false;
+  }
+
+  res.status(dbConnected ? 200 : 503).json({
+    ok: dbConnected,
+    service: 'Ayesha Muskan OS (CareerOS)',
+    environment: isProductionRuntime() ? 'production' : 'development',
+    uptimeSeconds: Math.floor(process.uptime()),
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     database: 'sqlite',
+    databaseConnected: dbConnected,
+    frontendBuilt: distBuilt,
+    timestamp: new Date().toISOString(),
   });
 });
 
@@ -2129,27 +2205,126 @@ app.post(
   }
 );
 
+// Unmatched /api/* routes always return clean JSON 404 (never fall through to HTML)
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  const production = isProductionRuntime();
+  const distDir = resolveDistDir();
+
+  console.info(
+    `[CareerOS Startup] mode=${production ? 'production' : 'development'} port=${PORT} cwd=${process.cwd()} distReady=${Boolean(distDir)} geminiConfigured=${Boolean(process.env.GEMINI_API_KEY)}`
+  );
+
+  if (!production) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distDir, 'index.html'));
+  } else if (distDir) {
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+          }
+        },
+      })
+    );
+
+    // SPA fallback routing for /, /dashboard, /settings, /profile, etc.
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api')) {
+        return next();
+      }
+      if (
+        req.path.startsWith('/assets/') ||
+        /\.(js|css|map|svg|png|jpe?g|webp|ico|woff2?|txt|json)$/i.test(req.path)
+      ) {
+        return res
+          .status(404)
+          .type('html')
+          .send(
+            renderSafeErrorPage(
+              404,
+              'Resource Not Found',
+              'The requested asset or file could not be found.'
+            )
+          );
+      }
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      return res.sendFile(path.join(distDir, 'index.html'), (err) => {
+        if (err) next(err);
       });
-    }
+    });
+  } else {
+    console.error(
+      '[CareerOS Startup Error] Production frontend build directory (dist/index.html) was not found. Ensure buildCommand runs "npm run build".'
+    );
+    app.get('*', (_req, res) => {
+      res
+        .status(503)
+        .type('html')
+        .send(
+          renderSafeErrorPage(
+            503,
+            'Application Build Unavailable',
+            'The web interface bundle has not been generated yet. Please verify the deployment build command runs "npm run build" and redeploy.'
+          )
+        );
+    });
   }
 
+  // Production-safe global error handler (never exposes raw Express stack traces)
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      const safeMsg = err instanceof Error ? err.message : 'Unexpected server error';
+      console.error(`[CareerOS Unhandled Error] path=${req.path} message=${safeMsg}`);
+      if (res.headersSent) return;
+
+      if (req.path.startsWith('/api')) {
+        const status =
+          typeof (err as { status?: number })?.status === 'number'
+            ? (err as { status: number }).status
+            : 500;
+        return res.status(status).json({
+          error: status === 400 ? 'Invalid JSON request payload.' : 'Internal server error.',
+        });
+      }
+
+      return res
+        .status(500)
+        .type('html')
+        .send(
+          renderSafeErrorPage(
+            500,
+            'Something went wrong',
+            'Ayesha Muskan OS encountered an unexpected error handling this request. Please refresh or return to the home view.'
+          )
+        );
+    }
+  );
+
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`CareerOS server listening on http://localhost:${PORT}`);
+    console.info(`[CareerOS Ready] Listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('[CareerOS Fatal Startup Error]:', err);
+  process.exit(1);
+});
